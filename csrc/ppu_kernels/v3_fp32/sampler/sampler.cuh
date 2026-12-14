@@ -2,6 +2,7 @@
 
 #include "../topk_arch_traits.cuh"
 #include "../topk_select_common.cuh"
+#include "../topk_select_public.cuh"
 #include "ppu_kernels/utils.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
@@ -1198,10 +1199,11 @@ __device__ __forceinline__ void recover_greater_mask(
                    scratch, scratch + args.topk);
 }
 
-template<typename Kernel, uint32_t ScanThreads>
+template<typename Kernel, uint32_t ScanThreads, typename FullRow>
 __device__ __forceinline__ void recover_row(TopkSelectArgs args, typename Kernel::Shared& smem,
                                             Row* state, uint32_t row,
-                                            uint32_t mask_stride, uint32_t out_index_bytes) {
+                                            uint32_t mask_stride, uint32_t out_index_bytes,
+                                            const FullRow& full_row) {
     const uint32_t greater = state->greater;
     auto* pairs = reinterpret_cast<uint64_t*>(state + 1);
     if (greater > finish_capacity_limit(args.topk) && greater <= PIVOT_GREATER_CAPACITY_MULTIPLIER * args.topk) {
@@ -1213,10 +1215,7 @@ __device__ __forceinline__ void recover_row(TopkSelectArgs args, typename Kernel
                greater <= args.vocab_size / 4) {
         recover_greater_mask<Kernel, ScanThreads>(args, smem, state, row, mask_stride, out_index_bytes);
     } else {
-        const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
-        Kernel::select(args, smem, row, out_index_bytes,
-                       RowScores{scores, args.vocab_size},
-                       pairs, pairs + args.topk);
+        full_row(row);
     }
 }
 
@@ -1225,17 +1224,41 @@ struct RetryStorage {
     uint32_t retries;
 };
 
-template<uint32_t RowsPerCta, uint32_t ScanThreads>
+// Share the public row selector's current implementation, not the removed
+// legacy sampler. The two storage layouts are used on disjoint paths.
+using StreamingRow = TopkSelectKernelFP32<kPublicLarge512T>;
+union StreamingRetryStorage {
+    RetryStorage recovery;
+    StreamingRow::SharedMemoryPlanFP32 scan;
+};
+
+template<uint32_t RowsPerCta, uint32_t ScanThreads, bool StreamFullRow = false>
 __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, uint32_t packed_stride) {
+    static_assert(!StreamFullRow || RowsPerCta == 1);
     const uint32_t mask_stride = packed_stride >> 1;
     const uint32_t out_index_bytes = (packed_stride & 1u) ? 8u : 4u;
     using Kernel = LowVgprRecovery;
-    __shared__ RetryStorage storage;
+    using Storage = std::conditional_t<StreamFullRow, StreamingRetryStorage, RetryStorage>;
+    __shared__ Storage workspace;
+    auto& storage = [&]() -> RetryStorage& {
+        if constexpr (StreamFullRow) return workspace.recovery;
+        else return workspace;
+    }();
     auto& smem = storage.smem;
+    auto full_row = [&](uint32_t row) {
+        if constexpr (StreamFullRow) {
+            StreamingRow::template topk_select_kernel_devfunc<false>(args, workspace.scan, out_index_bytes, row);
+        } else {
+            auto* pairs = reinterpret_cast<uint64_t*>(row_state(args, row) + 1);
+            const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
+            Kernel::select(args, smem, row, out_index_bytes, RowScores{scores, args.vocab_size},
+                           pairs, pairs + args.topk);
+        }
+    };
     if constexpr (RowsPerCta == 1) {
         Row* state = row_state(args, blockIdx.x);
         if (state->nan || !needs_retry(*state, args.topk)) return;
-        recover_row<Kernel, ScanThreads>(args, smem, state, blockIdx.x, mask_stride, out_index_bytes);
+        recover_row<Kernel, ScanThreads>(args, smem, state, blockIdx.x, mask_stride, out_index_bytes, full_row);
     } else {
         auto& retries = storage.retries;
         const uint32_t first = blockIdx.x * RowsPerCta;
@@ -1252,7 +1275,8 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, u
         __syncthreads();
         for (uint32_t mask = retries; mask; mask &= mask - 1) {
             const uint32_t row = first + __ffs(mask) - 1;
-            recover_row<Kernel, ScanThreads>(args, smem, row_state(args, row), row, mask_stride, out_index_bytes);
+            recover_row<Kernel, ScanThreads>(args, smem, row_state(args, row), row, mask_stride, out_index_bytes,
+                                             full_row);
             __syncthreads();
         }
     }
@@ -1260,13 +1284,18 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, u
 
 }  // namespace pivot
 
-static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes) {
+static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes,
+                                 const ArchPolicy& policy) {
     const uint32_t mask_stride = pivot_mask_stride(args.vocab_size, args.batch_size, args.topk);
     const uint32_t packed_stride = (mask_stride << 1) | uint32_t(out_index_bytes == 8u);
     const bool large_score_matrix = args.batch_size >= 512 ||
         uint64_t(args.batch_size) * args.vocab_size >= 256ull * 160 * 1024;
     const uint32_t large = uint32_t(large_score_matrix && args.topk == 1024 &&
                                     args.topk * 4096u > 16u * args.vocab_size);
+    const bool stream_full_row = policy.target == PpuTarget::Ppu15 && out_index_bytes == 4 &&
+        args.vocab_size == 129280 && args.topk == 1024 &&
+        (!large || (!args.sorted_value && (args.batch_size == 512 || args.batch_size == 1024))) &&
+        policy.can_fit_static_smem(sizeof(pivot::StreamingRetryStorage));
     auto launch = [&]<bool LARGE>() {
         constexpr int vectors = 8;
         constexpr int scan_threads = LARGE ? 32 : pivot::THREADS;
@@ -1277,6 +1306,10 @@ static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs&
         sequence.add(pivot::collect_tiles<vectors, scan_threads>, tiles, scan_threads, 0, args, mask_stride);
         sequence.add(pivot::finish_pivot_candidates, args.batch_size, pivot::FINISH_THREADS, 0,
                      args, (uint32_t(LARGE) << 8) | out_index_bytes);
+        if (stream_full_row) {
+            sequence.add(pivot::retry_rows<1, scan_threads, true>, args.batch_size, 512, 0, args, packed_stride);
+            return;
+        }
         const uint32_t retry_groups = (args.batch_size + rows_per_retry - 1) / rows_per_retry;
         sequence.add(pivot::retry_rows<rows_per_retry, scan_threads>, retry_groups, 512, 0,
                      args, packed_stride);

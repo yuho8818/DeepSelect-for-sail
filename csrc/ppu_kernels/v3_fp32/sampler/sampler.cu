@@ -66,7 +66,8 @@ void plan_sampler_oom(KernelSequence& sequence, const TopkSelectArgs& args, uint
 }
 
 template<typename Index>
-void plan_sampler_kernels(KernelSequence& sequence, const SamplerPlan& plan, const TopkSelectArgs& args) {
+void plan_sampler_kernels(KernelSequence& sequence, const SamplerPlan& plan, const TopkSelectArgs& args,
+                          const ArchPolicy& policy) {
     constexpr uint32_t out_index_bytes = sizeof(Index);
     switch (plan.route) {
         case SamplerRoute::small_warp:
@@ -77,7 +78,7 @@ void plan_sampler_kernels(KernelSequence& sequence, const SamplerPlan& plan, con
                 if (args.topk == 1024) plan_bucket_passes<true>(sequence, args, out_index_bytes);
                 else plan_bucket_passes<false>(sequence, args, out_index_bytes);
             } else {
-                plan_row_split_pivot(sequence, args, out_index_bytes);
+                plan_row_split_pivot(sequence, args, out_index_bytes, policy);
             }
             return;
         case SamplerRoute::none:
@@ -85,7 +86,7 @@ void plan_sampler_kernels(KernelSequence& sequence, const SamplerPlan& plan, con
     }
 }
 
-template void plan_sampler_kernels<int32_t>(KernelSequence&, const SamplerPlan&, const TopkSelectArgs&);
-template void plan_sampler_kernels<int64_t>(KernelSequence&, const SamplerPlan&, const TopkSelectArgs&);
+template void plan_sampler_kernels<int32_t>(KernelSequence&, const SamplerPlan&, const TopkSelectArgs&, const ArchPolicy&);
+template void plan_sampler_kernels<int64_t>(KernelSequence&, const SamplerPlan&, const TopkSelectArgs&, const ArchPolicy&);
 
 }  // namespace topk_select_fp32
