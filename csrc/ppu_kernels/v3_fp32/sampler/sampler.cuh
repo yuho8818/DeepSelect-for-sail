@@ -1016,6 +1016,27 @@ __global__ __launch_bounds__(THREADS) void estimate_pivot(TopkSelectArgs args) {
     if (threadIdx.x == rank) *state = {key, 0, 0, 0};
 }
 
+// Only for the M890 unordered, int32, K1024/V129280 route. More row-jittered
+// strata make the initial cutoff less sensitive to the sampled locations.
+__global__ __launch_bounds__(THREADS) void estimate_pivot_stratified(TopkSelectArgs args) {
+    constexpr uint32_t samples = 8192;
+    constexpr uint32_t pivot_rank = 88;
+    __shared__ uint32_t exchange[THREADS];
+    const auto* input = static_cast<const uint32_t*>(args.input) +
+                        uint64_t(blockIdx.x) * args.stride_input_batch;
+    uint32_t key = 0;
+    #pragma unroll
+    for (uint32_t j = 0; j < samples / (4 * THREADS); ++j) {
+        const auto col = sampler_column<samples>(4 * (threadIdx.x + j * THREADS),
+                                                  args.vocab_size, blockIdx.x);
+        const auto v = *reinterpret_cast<const uint4*>(input + col);
+        key = max(key, max(max(census_key(v.x), census_key(v.y)),
+                           max(census_key(v.z), census_key(v.w))));
+    }
+    key = rank_sample_key(key, exchange);
+    if (threadIdx.x == pivot_rank) *row_state(args, blockIdx.x) = {key, 0, 0, 0};
+}
+
 template<int VECTORS, int BLOCK_THREADS, bool NONNEGATIVE_PIVOT, bool FULL_TILE>
 __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t mask_stride) {
     constexpr int TILE = BLOCK_THREADS * VECTORS * 4;
@@ -1349,8 +1370,9 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, u
 
 }  // namespace pivot
 
-static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes,
-                                 const ArchPolicy& policy) {
+static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args,
+                                uint32_t out_index_bytes, const ArchPolicy& policy,
+                                bool stratified_pivot) {
     const uint32_t mask_stride = pivot_mask_stride(args.vocab_size, args.batch_size, args.topk);
     const uint32_t packed_stride = (mask_stride << 1) | uint32_t(out_index_bytes == 8u);
     const bool large_score_matrix = args.batch_size >= 512 ||
@@ -1369,7 +1391,10 @@ static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs&
         // Give the exact collector extra candidates on these M890 sampler shapes.
         // The independent midpoint sampler still handles large batches.
         if constexpr (!LARGE) {
-            if (out_index_bytes == 4 && !args.sorted_index &&
+            if (stratified_pivot && out_index_bytes == 4) {
+                sequence.add(pivot::estimate_pivot_stratified, args.batch_size,
+                             pivot::THREADS, 0, args);
+            } else if (out_index_bytes == 4 && !args.sorted_index &&
                 args.topk == 1024 && args.vocab_size == 129280) {
                 if (args.batch_size == 64)
                     sequence.add(pivot::estimate_pivot<false, 54>, args.batch_size, pivot::THREADS, 0, args);
