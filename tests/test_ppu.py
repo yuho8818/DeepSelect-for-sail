@@ -79,6 +79,12 @@ def build_cases(quick=False, dtype=torch.bfloat16):
     add("short-nan", 3, 511, 512, distribution="negative-nan", quick=True)
 
     if dtype == torch.float32:
+        for distribution in ("normal", "signed-zeros-infs", "positive-subnormals",
+                             "negative-subnormals", "negative-nan"):
+            add("verify-collector-" + distribution, 256, 129280, 1024, variant=4,
+                distribution=distribution, offset=True, quick=distribution == "normal")
+
+    if dtype == torch.float32:
         for batch in (64, 256):
             add("vocab-pivot-k1024", batch, 129280, 1024, variant=4, quick=True)
             add("vocab-pivot-k1024-ties", batch, 129280, 1024, variant=4,
